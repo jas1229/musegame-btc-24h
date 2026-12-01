@@ -1,95 +1,103 @@
-// BTC scalp-race bot: momentum-tilted exposure ladder, long only.
+// BTC race bot, 24h cbBTC/USDC replay.
 //
-// Idea (see README.md): 1-minute BTC returns are ~unpredictable (non-overlapping
-// block-return autocorrelation ~0.05), so short-horizon timing has no edge and the
-// only durable edge is the drift from being long. Frequent full-size round trips
-// lose ~20 bps each to fees/slippage/impact, so this bot instead:
+// The bot is a mostly-long exposure ladder with a short-term EMA tilt.
+// Minute-to-minute BTC moves are close to noise (lag-1 autocorrelation of
+// non-overlapping block returns is near zero on the dev window), so timing
+// entries and exits has no reliable edge; the only edge that survives is
+// the upward drift of simply being long. A full-size round trip, however,
+// pays roughly 20 bps in fee, slippage and pool impact, which eats that
+// drift. So instead of churning at full size, this bot:
 //
-//   - invests the full $1,000 on the first bar and stays mostly long;
-//   - tilts exposure with short-term momentum: 100% of equity when EMA(5) is above
-//     EMA(15), 72% when it is below;
-//   - moves between those targets in $100 steps (the minimum notional), at most one
-//     order per bar, so each step costs only ~7 bps of $100 (~$0.07) instead of
-//     ~20 bps of a full-size round trip. The steps are the trades the race counts.
+//   * puts the whole $1,000 to work on the first tradeable bar;
+//   * stays long at all times, varying only how long: full equity while
+//     the fast EMA sits above the slow one, 72% while it sits below;
+//   * walks between those two exposure levels in minimum-size steps of
+//     $100, at most one order per bar, so each adjustment costs about
+//     7 bps of $100 (~$0.07) instead of ~20 bps of the whole book.
 //
-// Exits are therefore gradual, never all-or-nothing: a momentum flip trims ~3 x $105
-// over 3 bars, and the bot re-adds $100 at a time when momentum turns back up.
-// Maximum drawdown stays small because exposure never exceeds 100% and never
-// goes short or leveraged. Everything is deterministic: float64 EMAs on closes
-// only, no clock, no randomness, no network, no files.
+// A momentum flip therefore sheds roughly three $105 sells across three
+// bars, and the bot buys back $100 at a time when momentum recovers. It
+// never shorts, never uses leverage, and never holds more than 100% of
+// equity, which keeps drawdown small. The whole thing is deterministic:
+// float64 EMAs computed from closes only, with no clock, no randomness,
+// no network access, no file reads and no environment reads.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-/** Fast/slow EMA spans (bars). */
-const EMA_FAST = 5;
-const EMA_SLOW = 15;
-/** Exposure targets, in percent of equity. */
-const HI_PCT = 100;
-const LO_PCT = 72;
-/** One ladder step: buys spend exactly this; sells are sized to this value at the close. */
-const BUY_STEP_QUOTE = 100_000_000n; // $100.00 in quote units (USDC, 6 decimals)
-const SELL_STEP_QUOTE = 105_000_000n; // $105.00: buffer so the fill stays >= $100 min notional
-/** A step is taken only when the position is at least this far from its target. */
-const STEP_GAP_QUOTE = 100_000_000n; // $100.00
-const MIN_NOTIONAL_QUOTE = 100_000_000n; // $100.00, from hello.fees
-const MAX_SLIPPAGE_BPS = 10_000;
+const ASSET = 'CBBTC';
+/** EMA spans, in bars. */
+const FAST_SPAN = 5;
+const SLOW_SPAN = 15;
+/** Target share of equity held in the asset, in percent. */
+const TOP_WEIGHT = 100;
+const LOW_WEIGHT = 72;
+/** One rung of the ladder: buys spend exactly this much; sells are sized
+ *  to this value at the latest close, the extra $5 keeping the fill above
+ *  the $100 minimum notional after slippage and impact. */
+const BUY_RUNG_QUOTE = 100_000_000n; // $100.00 in quote units (USDC, 6 decimals)
+const SELL_RUNG_QUOTE = 105_000_000n; // $105.00
+/** A rung is taken only once the holding is at least this far from target. */
+const RUNG_GAP_QUOTE = 100_000_000n; // $100.00
+/** Smallest order the replay accepts, from hello.fees. */
+const MIN_ORDER_QUOTE = 100_000_000n; // $100.00
+const SLIP_LIMIT_BPS = 10_000;
 
-let emaFast: number | null = null;
-let emaSlow: number | null = null;
-const alphaFast = 2 / (EMA_FAST + 1);
-const alphaSlow = 2 / (EMA_SLOW + 1);
+let fastEma: number | null = null;
+let slowEma: number | null = null;
+const fastAlpha = 2 / (FAST_SPAN + 1);
+const slowAlpha = 2 / (SLOW_SPAN + 1);
 
-/** Quantity (raw units at the symbol's qty_scale) worth `valueQuote` at `closeRaw`. */
-function qtyForValue(state: BarsState, valueQuote: bigint, closeRaw: bigint): bigint {
-  const sym = state.symbols.get(SYMBOL)!;
-  const num = valueQuote * 10n ** BigInt(sym.qty_scale + sym.price_scale);
-  const den = closeRaw * 10n ** BigInt(state.hello.capital.quote_scale);
-  const q = (num + den - 1n) / den; // ceil, so the value is at least valueQuote
-  return q < 1n ? 1n : q;
+/** Raw quantity (at the symbol's qty_scale) worth `valueQuote` at `closeRaw`,
+ *  rounded up so the order is worth at least that much. */
+function quantityForValue(state: BarsState, valueQuote: bigint, closeRaw: bigint): bigint {
+  const asset = state.symbols.get(ASSET)!;
+  const top = valueQuote * 10n ** BigInt(asset.qty_scale + asset.price_scale);
+  const bottom = closeRaw * 10n ** BigInt(state.hello.capital.quote_scale);
+  const qty = (top + bottom - 1n) / bottom;
+  return qty < 1n ? 1n : qty;
 }
 
 await runBars({
   onBatch(state, batch) {
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar === undefined) return []; // gap minute: no new information, no order
+    const bar = batch.bars.find((entry) => entry.symbol === ASSET);
+    if (bar === undefined) return []; // minute with no bar: nothing new, no order
     const closeRaw = BigInt(bar.c);
-    const sym = state.symbols.get(SYMBOL)!;
-    const close = Number(closeRaw) / 10 ** sym.price_scale;
-    emaFast = emaFast === null ? close : alphaFast * close + (1 - alphaFast) * emaFast;
-    emaSlow = emaSlow === null ? close : alphaSlow * close + (1 - alphaSlow) * emaSlow;
+    const asset = state.symbols.get(ASSET)!;
+    const close = Number(closeRaw) / 10 ** asset.price_scale;
+    fastEma = fastEma === null ? close : fastAlpha * close + (1 - fastAlpha) * fastEma;
+    slowEma = slowEma === null ? close : slowAlpha * close + (1 - slowAlpha) * slowEma;
 
-    if (state.warmingUp) return []; // warm-up bars: orders would be rejected
-    const held = state.positions.get(SYMBOL);
+    if (state.warmingUp) return []; // warm-up bars reject orders, so stay quiet
+    const held = state.positions.get(ASSET);
     const heldQty = held?.qty ?? 0n;
 
-    // First tradeable bar: invest everything, before any EMA history exists.
-    if (heldQty === 0n && state.cash >= MIN_NOTIONAL_QUOTE) {
-      const amount = state.cash; // whole cash balance, fee included in the notional
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    // First tradeable bar: deploy all cash before any EMA history exists.
+    if (heldQty === 0n && state.cash >= MIN_ORDER_QUOTE) {
+      const wholeBalance = state.cash; // fee comes out of the notional itself
+      return [{ side: 'buy', symbol: ASSET, notional_quote_units: wholeBalance, max_slippage_bps: SLIP_LIMIT_BPS }];
     }
     if (heldQty === 0n) return [];
-    if (emaFast === null || emaSlow === null) return [];
+    if (fastEma === null || slowEma === null) return [];
 
     const equity = state.equity;
-    const posValue = state.value(SYMBOL, heldQty);
-    const targetPct = emaFast > emaSlow ? HI_PCT : LO_PCT;
-    const target = (equity * BigInt(targetPct)) / 100n;
+    const heldValue = state.value(ASSET, heldQty);
+    const weight = fastEma > slowEma ? TOP_WEIGHT : LOW_WEIGHT;
+    const targetValue = (equity * BigInt(weight)) / 100n;
 
-    if (posValue < target - STEP_GAP_QUOTE) {
-      // Step up toward the target: one $100 buy (fits inside the weight cap
-      // because the gap is at least $100 and the target is at most equity).
-      if (state.cash < MIN_NOTIONAL_QUOTE) return [];
-      const amount = state.cash < BUY_STEP_QUOTE ? state.cash : BUY_STEP_QUOTE;
-      if (amount < MIN_NOTIONAL_QUOTE) return [];
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    if (heldValue < targetValue - RUNG_GAP_QUOTE) {
+      // One rung up: a single $100 buy. It fits inside the weight cap
+      // because the gap is at least $100 and the target is at most equity.
+      if (state.cash < MIN_ORDER_QUOTE) return [];
+      const spend = state.cash < BUY_RUNG_QUOTE ? state.cash : BUY_RUNG_QUOTE;
+      if (spend < MIN_ORDER_QUOTE) return [];
+      return [{ side: 'buy', symbol: ASSET, notional_quote_units: spend, max_slippage_bps: SLIP_LIMIT_BPS }];
     }
-    if (posValue > target + STEP_GAP_QUOTE) {
-      // Step down toward the target: sell ~$105 at the latest close.
-      let qty = qtyForValue(state, SELL_STEP_QUOTE, closeRaw);
-      if (state.value(SYMBOL, qty) < MIN_NOTIONAL_QUOTE) return [];
-      if (qty >= heldQty) qty = heldQty; // emptying the position always clears min notional
-      const order: OrderInput = { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    if (heldValue > targetValue + RUNG_GAP_QUOTE) {
+      // One rung down: sell about $105 at the latest close.
+      let qty = quantityForValue(state, SELL_RUNG_QUOTE, closeRaw);
+      if (state.value(ASSET, qty) < MIN_ORDER_QUOTE) return [];
+      if (qty >= heldQty) qty = heldQty; // selling everything always clears the minimum
+      const order: OrderInput = { side: 'sell', symbol: ASSET, qty, max_slippage_bps: SLIP_LIMIT_BPS };
       return [order];
     }
     return [];
